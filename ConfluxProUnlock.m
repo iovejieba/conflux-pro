@@ -154,15 +154,15 @@ static void ConfluxProUnlock_init(void) {
                        dispatch_get_main_queue(), ^{
             forcePremiumState();
         });
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                         dispatch_get_main_queue());
-        dispatch_source_set_timer(timer,
+        gPinTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                           dispatch_get_main_queue());
+        dispatch_source_set_timer(gPinTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                                   (uint64_t)(3.0 * NSEC_PER_SEC),
                                   (uint64_t)(1.0 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(timer, ^{
+        dispatch_source_set_event_handler(gPinTimer, ^{
             forcePremiumState();
         });
-        dispatch_resume(timer);
+        dispatch_resume(gPinTimer);
     }
 }
