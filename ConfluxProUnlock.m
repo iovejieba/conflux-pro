@@ -44,7 +44,13 @@ static BOOL isPremiumKey(NSString *key) {
 }
 
 static int32_t my_getInt32(id self, SEL _cmd, NSString *key) {
-    if (isTargetMMKV(self) && [key isEqualToString:kPremiumTypeKey]) return kUltraType;
+    if (isTargetMMKV(self) && [key isEqualToString:kPremiumTypeKey]) {
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            NSLog(@"[ConfluxProUnlock] premiumType read intercepted -> ultra");
+        });
+        return kUltraType;
+    }
     return orig_getInt32 ? orig_getInt32(self, _cmd, key) : 0;
 }
 
@@ -174,6 +180,17 @@ static void stripCloudKitIfNeeded(id container) {
 
 static void (*orig_loadPersistentStores)(id, SEL, void (^)(id, NSError *));
 static void (*orig_loadPersistentStoresCloudKit)(id, SEL, void (^)(id, NSError *));
+static void (*orig_setCloudKitOptions)(id, SEL, id);
+
+static void my_setCloudKitOptions(id self, SEL _cmd, id options) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSLog(@"[ConfluxProUnlock] sideload mode: ignoring setCloudKitContainerOptions:");
+    });
+    // Keep Core Data on the local SQLite store even if the app re-applies
+    // CloudKit options after launch.
+    if (orig_setCloudKitOptions) orig_setCloudKitOptions(self, _cmd, nil);
+}
 
 static void my_loadPersistentStores(id self, SEL _cmd, void (^completion)(id, NSError *)) {
     stripCloudKitIfNeeded(self);
@@ -232,6 +249,15 @@ static void installCoreDataHooks(void) {
             }
             orig_loadPersistentStores = (void *)method_getImplementation(baseMethod);
             method_setImplementation(baseMethod, (IMP)my_loadPersistentStores);
+        }
+
+        Class descriptionClass = NSClassFromString(@"NSPersistentStoreDescription");
+        Method setCloudKitMethod = descriptionClass
+            ? class_getInstanceMethod(descriptionClass, sel_registerName("setCloudKitContainerOptions:"))
+            : NULL;
+        if (setCloudKitMethod) {
+            orig_setCloudKitOptions = (void *)method_getImplementation(setCloudKitMethod);
+            method_setImplementation(setCloudKitMethod, (IMP)my_setCloudKitOptions);
         }
 
         Class contextClass = NSClassFromString(@"NSManagedObjectContext");
