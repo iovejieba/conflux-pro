@@ -74,6 +74,8 @@ python3 inject.py \
 - 本地 `PremiumType` 读取函数（`0x107d94`）改为直接返回 `2`；
 - `ResolvedPremium` 汇总写入处强制写 `type=Ultra`、`isLifetime=true`，压过服务端 IAP entitlement 快照返回的 `none`。
 
+新版 dylib 会在构造时扫描主程序 `__TEXT` 中的唯一签名，**在内存中**自行应用同样的两处补丁（tvOS 2.2.0 的 getter 同样处理），因此单独把 `ConfluxProUnlock.dylib` 注入未改代码的商店版 IPA 也能生效，不需要预先做二进制 patch。`--force-ios3-ultra` / `--force-tvos-ultra` 仅作为双保险的静态补丁选项保留。
+
 ## tvOS 2.2.0 与侧载闪退
 
 tvOS 版 Conflux 2.2.0 的会员存储也是 MMKV 实例 `giwppioca`，键 `c/exp/lt` 与 iOS 相同，dylib 可直接复用。
