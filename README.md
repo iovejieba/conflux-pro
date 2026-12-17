@@ -58,6 +58,35 @@ python3 inject.py \
 
 不改代码段、不抹掉原签名/entitlements，交给 TrollStore 安装时重签。
 
+## tvOS 2.2.0 与侧载闪退
+
+tvOS 版 Conflux 2.2.0 的会员存储也是 MMKV 实例 `giwppioca`，键 `c/exp/lt` 与 iOS 相同，dylib 可直接复用。
+
+侧载崩溃日志 `Conflux-2026-12-17-203714.ips` 显示：
+
+- 崩溃发生在 `-[NSManagedObjectContext save:]` → `NSPersistentStoreCoordinator _introspectLastErrorAndThrow`，抛出未捕获的 `NSException` 后 `SIGABRT`；
+- 已加载的注入库只有 `tvSideLoadFix.dylib`，没有 `ConfluxProUnlock.dylib`；
+- 原包 entitlements 带 `CloudKit` / `iCloud.app.svn.Conflux` / `group.app.svn.Conflux`，侧载签名后这些权限失效或变成陈旧值，`NSPersistentCloudKitContainer` 无法加载本地 store，后台保存时就抛异常。
+
+当前 dylib 增加了两层处理：
+
+1. 在 `NSPersistentContainer` 加载 store 前清掉 `cloudKitContainerOptions`，强制走本地 SQLite store（不依赖侧载的 iCloud 权限）；
+2. 包裹 `-[NSManagedObjectContext save:]`，捕获残余 Core Data `NSException`，转成 `NSError` 返回 `NO`，避免 `SIGABRT`。
+
+生成 tvOS 包：
+
+```bash
+python3 patch_platform.py --input dist-ConfluxProUnlock.dylib \
+  --output dist-ConfluxProUnlock-tvOS.dylib --platform tvos --minos 16.0
+python3 inject.py \
+  --ipa "Conflux (tvOS)_2.2.0.ipa" \
+  --dylib dist-ConfluxProUnlock-tvOS.dylib \
+  --extra-dylib tvSideLoadFix.dylib \
+  --tvos --out Conflux_2.2.0_tvOS_Ultra.ipa
+```
+
+`--extra-dylib` 可重复，用来保留现有的防闪退库。注入后主程序应同时包含两条 `LC_LOAD_DYLIB`，`ConfluxProUnlock-tvOS.dylib` 的 `LC_BUILD_VERSION` 平台应为 3（tvOS），并由侧载工具重新签名整个 IPA；tvOS dylib 已用 `ldid` 做 ad-hoc 签名。
+
 ## 验证
 
 安装后查看日志：
