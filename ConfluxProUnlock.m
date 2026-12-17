@@ -11,6 +11,7 @@
 #import <unistd.h>
 #import <string.h>
 #import <errno.h>
+#import <stdarg.h>
 
 static NSString *const kMMKVID = @"giwppioca";
 static NSString *const kPremiumTypeKey = @"c";
@@ -35,6 +36,47 @@ static double farFutureTimestamp(void) {
     return [[NSDate date] timeIntervalSince1970] + kFarFutureDays * kSecondsPerDay;
 }
 
+// Logs to both NSLog and Documents/ConfluxProUnlock.log so sideloaded builds
+// can be diagnosed through the Files app (the app enables file sharing).
+static void unlockLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"%@", message);
+
+    static dispatch_queue_t logQueue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logQueue = dispatch_queue_create("app.svn.Conflux.unlock.log", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(logQueue, ^{
+        @autoreleasepool {
+            NSArray<NSString *> *directories =
+                NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            NSString *directory = directories.firstObject ?:
+                [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+            if (!directory) return;
+            NSString *path = [directory stringByAppendingPathComponent:@"ConfluxProUnlock.log"];
+            NSFileManager *fileManager = [NSFileManager defaultManager];
+            if (![fileManager fileExistsAtPath:path]) {
+                [fileManager createFileAtPath:path contents:nil attributes:nil];
+            }
+            NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!handle) return;
+            @try {
+                [handle seekToEndOfFile];
+                NSData *data = [[message stringByAppendingString:@"\n"]
+                    dataUsingEncoding:NSUTF8StringEncoding];
+                [handle writeData:data];
+            } @catch (NSException *exception) {
+                (void)exception;
+            }
+            [handle closeFile];
+        }
+    });
+}
+
 static BOOL isTargetMMKV(id self) {
     if (!self) return NO;
     SEL sel = sel_registerName("mmapID");
@@ -51,11 +93,20 @@ static BOOL isPremiumKey(NSString *key) {
 }
 
 static int32_t my_getInt32(id self, SEL _cmd, NSString *key) {
-    if (isTargetMMKV(self) && [key isEqualToString:kPremiumTypeKey]) {
+    BOOL target = isTargetMMKV(self);
+    if ([key isEqualToString:kPremiumTypeKey]) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
-            NSLog(@"[ConfluxProUnlock] premiumType read intercepted -> ultra");
+            NSString *mmapID = nil;
+            SEL midSel = sel_registerName("mmapID");
+            if ([self respondsToSelector:midSel]) {
+                mmapID = ((id (*)(id, SEL))objc_msgSend)(self, midSel);
+            }
+            unlockLog(@"[ConfluxProUnlock] premium key c read: mmapID=%@ target=%d orig=%d",
+                      mmapID, target, orig_getInt32 != NULL);
         });
+    }
+    if (target && [key isEqualToString:kPremiumTypeKey]) {
         return kUltraType;
     }
     return orig_getInt32 ? orig_getInt32(self, _cmd, key) : 0;
@@ -290,13 +341,17 @@ static BOOL patchCodeBytes(void *address, const void *newBytes, size_t length) {
     uintptr_t pageEnd = (addr + length + pageSize - 1) & ~(pageSize - 1);
     vm_size_t regionSize = (vm_size_t)(pageEnd - pageStart);
 
+    errno = 0;
     kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pageStart, regionSize,
                                   false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t vmError = kr;
     BOOL madeWritable = (kr == KERN_SUCCESS);
     if (!madeWritable) {
+        errno = 0;
         if (mprotect((void *)pageStart, regionSize, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-            NSLog(@"[ConfluxProUnlock] runtime code patch: cannot make page writable at %p (%d)",
-                  address, errno);
+            int savedErrno = errno;
+            unlockLog(@"[ConfluxProUnlock] code patch FAILED at %p len=%zu vm_protect=%d errno=%d",
+                      address, length, vmError, savedErrno);
             return NO;
         }
     }
@@ -313,74 +368,116 @@ static BOOL patchCodeBytes(void *address, const void *newBytes, size_t length) {
     } else {
         mprotect((void *)pageStart, regionSize, PROT_READ | PROT_EXEC);
     }
-    return memcmp(address, newBytes, length) == 0;
+    BOOL ok = (memcmp(address, newBytes, length) == 0);
+    unlockLog(@"[ConfluxProUnlock] code patch %p len=%zu vm_protect=%d mprotectFallback=%d ok=%d",
+              address, length, vmError, !madeWritable, ok);
+    return ok;
 }
 
+static BOOL sIOSGetterPatched = NO;
+static BOOL sIOSResolvedPatched = NO;
+static BOOL sIOSLifetimePatched = NO;
+static BOOL sTvOSGetterPatched = NO;
+static BOOL sIOSSignatureSeen = NO;
+static BOOL sTvOSSignatureSeen = NO;
+static BOOL sRuntimePatchDone = NO;
+static int sRuntimePatchAttempts = 0;
+
 static void applyRuntimePremiumPatches(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        size_t textSize = 0;
-        uint8_t *base = mainTextBase(&textSize);
-        if (!base || textSize == 0) {
-            NSLog(@"[ConfluxProUnlock] runtime premium patch: main __TEXT,__text not found");
-            return;
+    if (sRuntimePatchDone) return;
+    sRuntimePatchAttempts++;
+
+    size_t textSize = 0;
+    uint8_t *base = mainTextBase(&textSize);
+    if (!base || textSize == 0) {
+        unlockLog(@"[ConfluxProUnlock] runtime scan FAILED: main __TEXT,__text not found (attempt %d)",
+                  sRuntimePatchAttempts);
+        return;
+    }
+    if (sRuntimePatchAttempts == 1) {
+        unlockLog(@"[ConfluxProUnlock] runtime scan start: base=%p textSize=%zu uid=%d",
+                  base, textSize, getuid());
+    }
+
+    // iOS 3.0.0 local PremiumType getter (0x107d94).
+    static const uint8_t iosLocalGetterSig[] = {
+        0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
+        0xfd, 0x43, 0x00, 0x91, 0xe8, 0xfe, 0x01, 0xd0
+    };
+    // iOS 3.0.0 ResolvedPremium atom update block (0x10b61c).
+    static const uint8_t iosResolvedBlockSig[] = {
+        0x79, 0x03, 0x00, 0x39, 0x08, 0x1b, 0x80, 0xb9,
+        0xa0, 0x83, 0x19, 0xb8, 0x1c, 0x00, 0x00, 0x12,
+        0x7c, 0x6b, 0x28, 0x38
+    };
+    // tvOS 2.2.0 PremiumType getter (0xafa50).
+    static const uint8_t tvosPremiumGetterSig[] = {
+        0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
+        0xfd, 0x43, 0x00, 0x91, 0xe8, 0xa3, 0x01, 0xf0
+    };
+    static const uint8_t returnUltra[] = {
+        0x40, 0x00, 0x80, 0x52,  // mov w0, #2
+        0xc0, 0x03, 0x5f, 0xd6   // ret
+    };
+
+    if (!sIOSGetterPatched) {
+        uint8_t *site = findPattern(base, textSize, iosLocalGetterSig,
+                                    sizeof(iosLocalGetterSig));
+        if (site) {
+            sIOSSignatureSeen = YES;
+            sIOSGetterPatched = patchCodeBytes(site, returnUltra, sizeof(returnUltra));
+            unlockLog(@"[ConfluxProUnlock] iOS getter patch at %p: %d",
+                      site, sIOSGetterPatched);
         }
+    }
 
-        // iOS 3.0.0 local PremiumType getter (0x107d94).
-        static const uint8_t iosLocalGetterSig[] = {
-            0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
-            0xfd, 0x43, 0x00, 0x91, 0xe8, 0xfe, 0x01, 0xd0
-        };
-        // iOS 3.0.0 ResolvedPremium atom update block (0x10b61c).
-        static const uint8_t iosResolvedBlockSig[] = {
-            0x79, 0x03, 0x00, 0x39, 0x08, 0x1b, 0x80, 0xb9,
-            0xa0, 0x83, 0x19, 0xb8, 0x1c, 0x00, 0x00, 0x12,
-            0x7c, 0x6b, 0x28, 0x38
-        };
-        // tvOS 2.2.0 PremiumType getter (0xafa50).
-        static const uint8_t tvosPremiumGetterSig[] = {
-            0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
-            0xfd, 0x43, 0x00, 0x91, 0xe8, 0xa3, 0x01, 0xf0
-        };
-        static const uint8_t returnUltra[] = {
-            0x40, 0x00, 0x80, 0x52,  // mov w0, #2
-            0xc0, 0x03, 0x5f, 0xd6   // ret
-        };
-
-        uint8_t *iosGetter = findPattern(base, textSize, iosLocalGetterSig,
-                                         sizeof(iosLocalGetterSig));
-        if (iosGetter) {
-            BOOL getterOK = patchCodeBytes(iosGetter, returnUltra, sizeof(returnUltra));
-            BOOL resolveOK = NO;
+    if (!sIOSResolvedPatched) {
+        uint8_t *site = findPattern(base, textSize, iosResolvedBlockSig,
+                                    sizeof(iosResolvedBlockSig));
+        if (site) {
+            sIOSSignatureSeen = YES;
+            // mov w25,#2; strb w25,[x27]; ldrsw x8,[x24,#0x18]; mov w28,#1
+            static const uint32_t resolvedWords[] = {
+                0x52800059, 0x39000379, 0xb9801b08, 0x5280003c
+            };
+            BOOL resolvedOK = patchCodeBytes(site, resolvedWords, sizeof(resolvedWords));
             BOOL lifetimeOK = NO;
-            // Find the resolve block before patching anything that could overlap it.
-            uint8_t *iosResolved = findPattern(base, textSize, iosResolvedBlockSig,
-                                               sizeof(iosResolvedBlockSig));
-            if (iosResolved) {
-                // mov w25,#2; strb w25,[x27]; ldrsw x8,[x24,#0x18]; mov w28,#1
-                static const uint32_t resolvedWords[] = {
-                    0x52800059, 0x39000379, 0xb9801b08, 0x5280003c
-                };
-                resolveOK = patchCodeBytes(iosResolved, resolvedWords, sizeof(resolvedWords));
+            if (resolvedOK) {
                 static const uint32_t lifetimeBytesWord = 0x52800028; // mov w8,#1
-                lifetimeOK = patchCodeBytes(iosResolved + 0x1DC, &lifetimeBytesWord,
+                lifetimeOK = patchCodeBytes(site + 0x1DC, &lifetimeBytesWord,
                                             sizeof(lifetimeBytesWord));
             }
-            NSLog(@"[ConfluxProUnlock] iOS 3.x runtime patch: getter=%d resolved=%d lifetime=%d",
-                  getterOK, resolveOK, lifetimeOK);
+            sIOSResolvedPatched = resolvedOK;
+            sIOSLifetimePatched = lifetimeOK;
+            unlockLog(@"[ConfluxProUnlock] iOS resolved patch at %p: resolved=%d lifetime=%d",
+                      site, resolvedOK, lifetimeOK);
         }
+    }
 
-        uint8_t *tvosGetter = findPattern(base, textSize, tvosPremiumGetterSig,
-                                          sizeof(tvosPremiumGetterSig));
-        if (tvosGetter) {
-            BOOL tvosOK = patchCodeBytes(tvosGetter, returnUltra, sizeof(returnUltra));
-            NSLog(@"[ConfluxProUnlock] tvOS 2.2.0 runtime premium patch: getter=%d", tvosOK);
+    if (!sTvOSGetterPatched) {
+        uint8_t *site = findPattern(base, textSize, tvosPremiumGetterSig,
+                                    sizeof(tvosPremiumGetterSig));
+        if (site) {
+            sTvOSSignatureSeen = YES;
+            sTvOSGetterPatched = patchCodeBytes(site, returnUltra, sizeof(returnUltra));
+            unlockLog(@"[ConfluxProUnlock] tvOS getter patch at %p: %d",
+                      site, sTvOSGetterPatched);
         }
+    }
 
-        if (!iosGetter && !tvosGetter) {
-            NSLog(@"[ConfluxProUnlock] no known PremiumType signature; relying on MMKV hooks");
-        }
-    });
+    BOOL iosDone = sIOSGetterPatched && sIOSResolvedPatched && sIOSLifetimePatched;
+    BOOL tvosDone = sTvOSGetterPatched;
+    if (iosDone || tvosDone) {
+        sRuntimePatchDone = YES;
+        unlockLog(@"[ConfluxProUnlock] runtime premium patch complete on attempt %d "
+                  "(iOS=%d tvOS=%d)", sRuntimePatchAttempts, iosDone, tvosDone);
+    } else {
+        unlockLog(@"[ConfluxProUnlock] runtime patch incomplete on attempt %d "
+                  "(seen iOS=%d tvOS=%d patched getter=%d resolved=%d lifetime=%d tv=%d)",
+                  sRuntimePatchAttempts, sIOSSignatureSeen, sTvOSSignatureSeen,
+                  sIOSGetterPatched, sIOSResolvedPatched, sIOSLifetimePatched,
+                  sTvOSGetterPatched);
+    }
 }
 
 static void installCoreDataHooks(void) {
@@ -423,10 +520,10 @@ static void installCoreDataHooks(void) {
             method_setImplementation(saveMethod, (IMP)my_contextSave);
         }
         installed = YES;
-        NSLog(@"[ConfluxProUnlock] Core Data sideload hooks installed (CloudKit entitled=%s)",
-              hasCloudKitEntitlement() ? "yes" : "no");
+        unlockLog(@"[ConfluxProUnlock] Core Data sideload hooks installed (CloudKit entitled=%s)",
+                  hasCloudKitEntitlement() ? "yes" : "no");
     } else {
-        NSLog(@"[ConfluxProUnlock] Core Data classes not available");
+        unlockLog(@"[ConfluxProUnlock] Core Data classes not available");
     }
 }
 
@@ -435,7 +532,7 @@ static void installMMKVHooks(void) {
     if (installed) return;
     Class cls = NSClassFromString(@"MMKV");
     if (!cls) {
-        NSLog(@"[ConfluxProUnlock] MMKV class not found yet");
+        unlockLog(@"[ConfluxProUnlock] MMKV class not found yet");
         return;
     }
     hookMethod(cls, sel_registerName("getInt32ForKey:"), (IMP)my_getInt32, (IMP *)&orig_getInt32);
@@ -448,7 +545,7 @@ static void installMMKVHooks(void) {
     hookMethod(cls, sel_registerName("removeValuesForKeys:"), (IMP)my_removeValues, (IMP *)&orig_removeValues);
     hookMethod(cls, sel_registerName("clearAll"), (IMP)my_clearAll, (IMP *)&orig_clearAll);
     installed = YES;
-    NSLog(@"[ConfluxProUnlock] MMKV hooks installed");
+    unlockLog(@"[ConfluxProUnlock] MMKV hooks installed");
 }
 
 static void forcePremiumState(void) {
@@ -478,10 +575,19 @@ static void ConfluxProUnlock_init(void) {
         installCoreDataHooks();
         dispatch_async(dispatch_get_main_queue(), ^{
             // Retry in case the host loads MMKV lazily after our constructor.
+            applyRuntimePremiumPatches();
             installMMKVHooks();
             installCoreDataHooks();
             forcePremiumState();
         });
+        const int64_t retryDelaysMs[] = {200, 600, 1200, 2500};
+        for (size_t i = 0; i < sizeof(retryDelaysMs) / sizeof(retryDelaysMs[0]); i++) {
+            int64_t delayMs = retryDelaysMs[i];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                applyRuntimePremiumPatches();
+            });
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             installMMKVHooks();
