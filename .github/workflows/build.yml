@@ -17,9 +17,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl xz-utils make git perl \
-            libssl3 libncurses6 libtinfo6 libxml2
+          sudo apt-get install -y --no-install-recommends             ca-certificates curl xz-utils make git perl libxml2             libtinfo6 libncurses6 || true
+          # Ubuntu 24.04 ships libssl3t64 instead of libssl3; the toolchain
+          # only needs the standard runtime libraries.
+          sudo apt-get install -y --no-install-recommends libssl3t64 || true
+          ldconfig
 
       - name: Setup Theos and iOS cross toolchain
         run: |
