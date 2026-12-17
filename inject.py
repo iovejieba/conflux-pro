@@ -10,7 +10,10 @@ import argparse, os, plistlib, shutil, struct, sys, tempfile, zipfile
 MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLIB = 0x0C
+LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_CODE_SIGNATURE = 0x1D
+LC_BUILD_VERSION = 0x32
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
 
 
 def align(v, a):
@@ -75,6 +78,55 @@ class MachOEditor:
         self.sizeofcmds += cmdsize
         struct.pack_into('<II', self.data, 16, self.ncmds, self.sizeofcmds)
 
+
+    def backport_ios16(self):
+        """Lower deployment target and weaken iOS 17-only dependencies.
+
+        Returns a list of human-readable changes. This is a launchability
+        shim: missing symbols become null instead of aborting in dyld, so the
+        app can start on iOS 16. Code paths that actually call an unavailable
+        API still need a runtime fallback.
+        """
+        changes = []
+        commands = self.commands()
+        for off, cmd, cmdsize in commands:
+            if cmd == LC_BUILD_VERSION:
+                minos, = struct.unpack_from('<I', self.data, off + 12)
+                if minos > 0x100000:
+                    struct.pack_into('<I', self.data, off + 12, 0x100000)
+                    changes.append(f'LC_BUILD_VERSION minos {minos:#x} -> 0x100000')
+            elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB):
+                nameoff, = struct.unpack_from('<I', self.data, off + 8)
+                name = bytes(self.data[off + nameoff:off + cmdsize]).split(b'\x00')[0].decode('utf-8', 'replace')
+                weak_required = (
+                    'Symbols.framework' in name or
+                    'libswiftObservation' in name or
+                    'libswiftSynchronization' in name or
+                    '_StoreKit_SwiftUI' in name
+                )
+                if weak_required and cmd == LC_LOAD_DYLIB:
+                    struct.pack_into('<I', self.data, off, LC_LOAD_WEAK_DYLIB)
+                    changes.append(f'weak-link {name}')
+        # Mark every chained import weak. Existing symbols still resolve
+        # normally; only genuinely missing symbols become null.
+        fixups = next(((off, cmdsize) for off, cmd, cmdsize in commands
+                       if cmd == LC_DYLD_CHAINED_FIXUPS), None)
+        if fixups:
+            off, _ = fixups
+            dataoff, datasize = struct.unpack_from('<II', self.data, off + 8)
+            version, starts_off, imports_off, symbols_off, count, imp_fmt, sym_fmt =                 struct.unpack_from('<IIIIIII', self.data, dataoff)
+            if imp_fmt == 1:
+                base = dataoff + imports_off
+                weak_count = 0
+                for i in range(count):
+                    pos = base + i * 4
+                    raw, = struct.unpack_from('<I', self.data, pos)
+                    if not (raw & (1 << 8)):
+                        struct.pack_into('<I', self.data, pos, raw | (1 << 8))
+                        weak_count += 1
+                changes.append(f'chained imports marked weak: {weak_count}/{count}')
+        return changes
+
     def save(self):
         with open(self.path, 'wb') as f:
             f.write(self.data)
@@ -85,6 +137,8 @@ def main():
     ap.add_argument('--ipa', required=True)
     ap.add_argument('--dylib', required=True)
     ap.add_argument('--out', required=True)
+    ap.add_argument('--backport-ios16', action='store_true',
+                    help='lower minos to 16.0 and weaken iOS 17-only imports')
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix='conflux_inject_')
@@ -96,6 +150,12 @@ def main():
         info = plistlib.load(f)
     exe = os.path.join(app_dir, info['CFBundleExecutable'])
 
+    if args.backport_ios16:
+        info['MinimumOSVersion'] = '16.0'
+        with open(os.path.join(app_dir, 'Info.plist'), 'wb') as f:
+            plistlib.dump(info, f, sort_keys=False)
+        print('[+] Info.plist MinimumOSVersion -> 16.0')
+
     fw = os.path.join(app_dir, 'Frameworks')
     os.makedirs(fw, exist_ok=True)
     dylib_name = os.path.basename(args.dylib)
@@ -103,10 +163,13 @@ def main():
     os.chmod(os.path.join(fw, dylib_name), 0o755)
 
     ed = MachOEditor(exe)
+    if args.backport_ios16:
+        for change in ed.backport_ios16():
+            print('[+] ' + change)
     lc_path = f'@executable_path/Frameworks/{dylib_name}'
     if not ed.has_dylib(dylib_name):
         ed.add_load_dylib(lc_path)
-        ed.save()
+    ed.save()
     print(f'[+] injected {dylib_name} -> {lc_path}')
 
     if os.path.exists(args.out):
