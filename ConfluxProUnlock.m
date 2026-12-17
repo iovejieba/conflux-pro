@@ -292,7 +292,6 @@ static BOOL patchCodeBytes(void *address, const void *newBytes, size_t length) {
     }
 
     memcpy(address, newBytes, length);
-    __builtin___clear_cache((char *)address, (char *)address + length);
     sys_icache_invalidate(address, length);
 
     if (madeWritable) {
