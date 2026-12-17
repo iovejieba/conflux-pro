@@ -47,7 +47,9 @@ jobs:
           DYLIB=$(find .theos -name 'ConfluxProUnlock.dylib' | head -1)
           [ -n "$DYLIB" ] || { echo "::error::dylib not found"; exit 1; }
           cp "$DYLIB" dist-ConfluxProUnlock.dylib
-          ls -lh dist-ConfluxProUnlock.dylib
+          python3 patch_platform.py --input dist-ConfluxProUnlock.dylib \\
+            --output dist-ConfluxProUnlock-tvOS.dylib --platform tvos --minos 16.0
+          ls -lh dist-ConfluxProUnlock*.dylib
 
       - name: Verify dylib
         run: |
@@ -61,11 +63,24 @@ jobs:
             echo "::error::CydiaSubstrate dependency leaked"
             exit 1
           fi
+          python3 - <<'PY'
+          import struct
+          d = open('dist-ConfluxProUnlock-tvOS.dylib', 'rb').read()
+          ncmds = struct.unpack_from('<I', d, 16)[0]
+          off, platforms = 32, []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from('<II', d, off)
+              if cmd == 0x32:
+                  platforms.append(struct.unpack_from('<I', d, off + 8)[0])
+              off += cmdsize
+          print('tvOS LC_BUILD_VERSION platforms:', platforms)
+          assert platforms == [3], platforms
+          PY
           echo "OK"
 
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
           name: ConfluxProUnlock-dylib
-          path: dist-ConfluxProUnlock.dylib
+          path: dist-ConfluxProUnlock*.dylib
           if-no-files-found: error

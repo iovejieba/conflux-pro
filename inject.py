@@ -53,6 +53,13 @@ class MachOEditor:
                 s_off += 80
         return best
 
+    def build_platform(self):
+        for off, cmd, cmdsize in self.commands():
+            if cmd == LC_BUILD_VERSION:
+                platform, minos, sdk, ntools = struct.unpack_from('<IIII', self.data, off + 8)
+                return platform, minos, sdk
+        return None
+
     def has_dylib(self, name):
         for off, cmd, cmdsize in self.commands():
             if cmd != LC_LOAD_DYLIB:
@@ -139,6 +146,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--backport-ios16', action='store_true',
                     help='lower minos to 16.0 and weaken iOS 17-only imports')
+    ap.add_argument('--tvos', action='store_true',
+                    help='validate tvOS platform for both app and injected dylib')
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix='conflux_inject_')
@@ -149,6 +158,21 @@ def main():
     with open(os.path.join(app_dir, 'Info.plist'), 'rb') as f:
         info = plistlib.load(f)
     exe = os.path.join(app_dir, info['CFBundleExecutable'])
+
+    if args.backport_ios16 and args.tvos:
+        raise SystemExit('--backport-ios16 is only for the iOS build')
+    if args.tvos:
+        platforms = info.get('CFBundleSupportedPlatforms', [])
+        if 'AppleTVOS' not in platforms:
+            raise SystemExit(f'input IPA is not tvOS: {platforms}')
+        dylib_ed = MachOEditor(args.dylib)
+        bp = dylib_ed.build_platform()
+        if not bp or bp[0] != 3:
+            raise SystemExit(
+                'dylib LC_BUILD_VERSION is not tvOS (platform 3); '
+                'run patch_platform.py --platform tvos first')
+        print(f'[+] tvOS platform verified: app={platforms}, '
+              f'dylib platform={bp[0]} minos={bp[1]:#x} sdk={bp[2]:#x}')
 
     if args.backport_ios16:
         info['MinimumOSVersion'] = '16.0'
