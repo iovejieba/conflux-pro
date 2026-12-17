@@ -1,0 +1,73 @@
+name: Build Conflux Pro Unlock dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils make git perl \
+            libssl3 libncurses6 libtinfo6 libxml2
+
+      - name: Setup Theos and iOS cross toolchain
+        run: |
+          set -euo pipefail
+          export THEOS="$RUNNER_TEMP/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz \
+            | tar -xJ -C "$THEOS/toolchain"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch iOS SDK
+        run: |
+          set -euo pipefail
+          curl -fL https://github.com/theos/sdks/archive/master.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$RUNNER_TEMP"/sdks-master/iPhoneOS*.sdk "$THEOS/sdks/"
+          ls "$THEOS/sdks"
+
+      - name: Build dylib
+        run: |
+          set -euo pipefail
+          make clean || true
+          make FINALPACKAGE=1 DEBUG=0
+          DYLIB=$(find .theos -name 'ConfluxProUnlock.dylib' | head -1)
+          [ -n "$DYLIB" ] || { echo "::error::dylib not found"; exit 1; }
+          cp "$DYLIB" dist-ConfluxProUnlock.dylib
+          ls -lh dist-ConfluxProUnlock.dylib
+
+      - name: Verify dylib
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          file dist-ConfluxProUnlock.dylib
+          otool -hv dist-ConfluxProUnlock.dylib
+          echo "--- undefined symbols ---"
+          nm -u dist-ConfluxProUnlock.dylib | head -60
+          if nm -u dist-ConfluxProUnlock.dylib | grep -qi substrate; then
+            echo "::error::CydiaSubstrate dependency leaked"
+            exit 1
+          fi
+          echo "OK"
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConfluxProUnlock-dylib
+          path: dist-ConfluxProUnlock.dylib
+          if-no-files-found: error
