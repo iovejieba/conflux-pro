@@ -4,6 +4,13 @@
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <sys/mman.h>
+#import <unistd.h>
+#import <string.h>
+#import <errno.h>
 
 static NSString *const kMMKVID = @"giwppioca";
 static NSString *const kPremiumTypeKey = @"c";
@@ -227,6 +234,146 @@ static BOOL my_contextSave(id self, SEL _cmd, NSError **error) {
     }
 }
 
+#pragma mark - Runtime premium patches (dylib-only injection)
+
+static uint8_t *findPattern(uint8_t *haystack, size_t haystackLength,
+                            const uint8_t *needle, size_t needleLength) {
+    if (!haystack || !needle || needleLength == 0 || haystackLength < needleLength) return NULL;
+    size_t last = haystackLength - needleLength;
+    for (size_t i = 0; i <= last; i++) {
+        if (haystack[i] == needle[0] && memcmp(haystack + i, needle, needleLength) == 0) {
+            return haystack + i;
+        }
+    }
+    return NULL;
+}
+
+static uint8_t *mainTextBase(size_t *textSize) {
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; i++) {
+        const struct mach_header_64 *header =
+            (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!header || header->magic != MH_MAGIC_64 || header->filetype != MH_EXECUTE) continue;
+        const struct load_command *command = (const struct load_command *)(header + 1);
+        for (uint32_t n = 0; n < header->ncmds; n++) {
+            if (command->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *segment =
+                    (const struct segment_command_64 *)command;
+                if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0) {
+                    if (textSize) *textSize = (size_t)segment->vmsize;
+                    return (uint8_t *)header;
+                }
+            }
+            if (command->cmdsize == 0) break;
+            command = (const struct load_command *)((const uint8_t *)command + command->cmdsize);
+        }
+    }
+    return NULL;
+}
+
+static BOOL patchCodeBytes(void *address, const void *newBytes, size_t length) {
+    extern void sys_icache_invalidate(void *start, size_t len);
+    uintptr_t addr = (uintptr_t)address;
+    uintptr_t pageSize = (uintptr_t)sysconf(_SC_PAGESIZE);
+    if (pageSize == 0) pageSize = 0x4000;
+    uintptr_t pageStart = addr & ~(pageSize - 1);
+    uintptr_t pageEnd = (addr + length + pageSize - 1) & ~(pageSize - 1);
+    vm_size_t regionSize = (vm_size_t)(pageEnd - pageStart);
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pageStart, regionSize,
+                                  false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    BOOL madeWritable = (kr == KERN_SUCCESS);
+    if (!madeWritable) {
+        if (mprotect((void *)pageStart, regionSize, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            NSLog(@"[ConfluxProUnlock] runtime code patch: cannot make page writable at %p (%d)",
+                  address, errno);
+            return NO;
+        }
+    }
+
+    memcpy(address, newBytes, length);
+    __builtin___clear_cache((char *)address, (char *)address + length);
+    sys_icache_invalidate(address, length);
+
+    if (madeWritable) {
+        kr = vm_protect(mach_task_self(), (vm_address_t)pageStart, regionSize,
+                        false, VM_PROT_READ | VM_PROT_EXECUTE);
+        if (kr != KERN_SUCCESS) {
+            mprotect((void *)pageStart, regionSize, PROT_READ | PROT_EXEC);
+        }
+    } else {
+        mprotect((void *)pageStart, regionSize, PROT_READ | PROT_EXEC);
+    }
+    return memcmp(address, newBytes, length) == 0;
+}
+
+static void applyRuntimePremiumPatches(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        size_t textSize = 0;
+        uint8_t *base = mainTextBase(&textSize);
+        if (!base || textSize == 0) {
+            NSLog(@"[ConfluxProUnlock] runtime premium patch: main __TEXT not found");
+            return;
+        }
+
+        // iOS 3.0.0 local PremiumType getter (0x107d94).
+        static const uint8_t iosLocalGetterSig[] = {
+            0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
+            0xfd, 0x43, 0x00, 0x91, 0xe8, 0xfe, 0x01, 0xd0
+        };
+        // iOS 3.0.0 ResolvedPremium atom update block (0x10b61c).
+        static const uint8_t iosResolvedBlockSig[] = {
+            0x79, 0x03, 0x00, 0x39, 0x08, 0x1b, 0x80, 0xb9,
+            0xa0, 0x83, 0x19, 0xb8, 0x1c, 0x00, 0x00, 0x12,
+            0x7c, 0x6b, 0x28, 0x38
+        };
+        // tvOS 2.2.0 PremiumType getter (0xafa50).
+        static const uint8_t tvosPremiumGetterSig[] = {
+            0xf4, 0x4f, 0xbe, 0xa9, 0xfd, 0x7b, 0x01, 0xa9,
+            0xfd, 0x43, 0x00, 0x91, 0xe8, 0xa3, 0x01, 0xf0
+        };
+        static const uint8_t returnUltra[] = {
+            0x40, 0x00, 0x80, 0x52,  // mov w0, #2
+            0xc0, 0x03, 0x5f, 0xd6   // ret
+        };
+
+        uint8_t *iosGetter = findPattern(base, textSize, iosLocalGetterSig,
+                                         sizeof(iosLocalGetterSig));
+        if (iosGetter) {
+            BOOL getterOK = patchCodeBytes(iosGetter, returnUltra, sizeof(returnUltra));
+            BOOL resolveOK = NO;
+            BOOL lifetimeOK = NO;
+            // Find the resolve block before patching anything that could overlap it.
+            uint8_t *iosResolved = findPattern(base, textSize, iosResolvedBlockSig,
+                                               sizeof(iosResolvedBlockSig));
+            if (iosResolved) {
+                // mov w25,#2; strb w25,[x27]; ldrsw x8,[x24,#0x18]; mov w28,#1
+                static const uint32_t resolvedWords[] = {
+                    0x52800059, 0x39000379, 0xb9801b08, 0x5280003c
+                };
+                resolveOK = patchCodeBytes(iosResolved, resolvedWords, sizeof(resolvedWords));
+                static const uint32_t lifetimeBytesWord = 0x52800028; // mov w8,#1
+                lifetimeOK = patchCodeBytes(iosResolved + 0x1DC, &lifetimeBytesWord,
+                                            sizeof(lifetimeBytesWord));
+            }
+            NSLog(@"[ConfluxProUnlock] iOS 3.x runtime patch: getter=%d resolved=%d lifetime=%d",
+                  getterOK, resolveOK, lifetimeOK);
+        }
+
+        uint8_t *tvosGetter = findPattern(base, textSize, tvosPremiumGetterSig,
+                                          sizeof(tvosPremiumGetterSig));
+        if (tvosGetter) {
+            BOOL tvosOK = patchCodeBytes(tvosGetter, returnUltra, sizeof(returnUltra));
+            NSLog(@"[ConfluxProUnlock] tvOS 2.2.0 runtime premium patch: getter=%d", tvosOK);
+        }
+
+        if (!iosGetter && !tvosGetter) {
+            NSLog(@"[ConfluxProUnlock] no known PremiumType signature; relying on MMKV hooks");
+        }
+    });
+}
+
 static void installCoreDataHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -317,6 +464,7 @@ static void forcePremiumState(void) {
 __attribute__((constructor))
 static void ConfluxProUnlock_init(void) {
     @autoreleasepool {
+        applyRuntimePremiumPatches();
         installMMKVHooks();
         installCoreDataHooks();
         dispatch_async(dispatch_get_main_queue(), ^{
