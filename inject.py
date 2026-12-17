@@ -148,6 +148,8 @@ def main():
                     help='lower minos to 16.0 and weaken iOS 17-only imports')
     ap.add_argument('--tvos', action='store_true',
                     help='validate tvOS platform for both app and injected dylib')
+    ap.add_argument('--extra-dylib', action='append', default=[],
+                    help='additional dylib to inject (repeatable); must match --tvos platform')
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix='conflux_inject_')
@@ -173,6 +175,11 @@ def main():
                 'run patch_platform.py --platform tvos first')
         print(f'[+] tvOS platform verified: app={platforms}, '
               f'dylib platform={bp[0]} minos={bp[1]:#x} sdk={bp[2]:#x}')
+        for extra in args.extra_dylib:
+            extra_bp = MachOEditor(extra).build_platform()
+            if not extra_bp or extra_bp[0] != 3:
+                raise SystemExit(f'extra dylib is not tvOS: {extra}')
+            print(f'[+] extra tvOS dylib verified: {os.path.basename(extra)}')
 
     if args.backport_ios16:
         info['MinimumOSVersion'] = '16.0'
@@ -182,19 +189,23 @@ def main():
 
     fw = os.path.join(app_dir, 'Frameworks')
     os.makedirs(fw, exist_ok=True)
-    dylib_name = os.path.basename(args.dylib)
-    shutil.copy2(args.dylib, os.path.join(fw, dylib_name))
-    os.chmod(os.path.join(fw, dylib_name), 0o755)
 
     ed = MachOEditor(exe)
     if args.backport_ios16:
         for change in ed.backport_ios16():
             print('[+] ' + change)
-    lc_path = f'@executable_path/Frameworks/{dylib_name}'
-    if not ed.has_dylib(dylib_name):
-        ed.add_load_dylib(lc_path)
+
+    for dylib in [args.dylib] + list(args.extra_dylib):
+        dylib_name = os.path.basename(dylib)
+        shutil.copy2(dylib, os.path.join(fw, dylib_name))
+        os.chmod(os.path.join(fw, dylib_name), 0o755)
+        lc_path = f'@executable_path/Frameworks/{dylib_name}'
+        if not ed.has_dylib(dylib_name):
+            ed.add_load_dylib(lc_path)
+        print(f'[+] injected {dylib_name} -> {lc_path}')
+    if args.extra_dylib:
+        print(f'[+] injected extras: {", ".join(os.path.basename(x) for x in args.extra_dylib)}')
     ed.save()
-    print(f'[+] injected {dylib_name} -> {lc_path}')
 
     if os.path.exists(args.out):
         os.remove(args.out)

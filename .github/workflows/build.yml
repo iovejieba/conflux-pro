@@ -47,8 +47,16 @@ jobs:
           DYLIB=$(find .theos -name 'ConfluxProUnlock.dylib' | head -1)
           [ -n "$DYLIB" ] || { echo "::error::dylib not found"; exit 1; }
           cp "$DYLIB" dist-ConfluxProUnlock.dylib
-          python3 patch_platform.py --input dist-ConfluxProUnlock.dylib \\
+          python3 patch_platform.py --input dist-ConfluxProUnlock.dylib \
             --output dist-ConfluxProUnlock-tvOS.dylib --platform tvos --minos 16.0
+          LDID="$(command -v ldid || find "$THEOS" -maxdepth 5 -name ldid -type f | head -1 || true)"
+          echo "LDID=$LDID"
+          if [ -n "$LDID" ]; then
+            "$LDID" -S dist-ConfluxProUnlock-tvOS.dylib
+            echo "re-signed tvOS dylib"
+          else
+            echo "::warning::ldid not found; sideloader must re-sign the nested tvOS dylib"
+          fi
           ls -lh dist-ConfluxProUnlock*.dylib
 
       - name: Verify dylib

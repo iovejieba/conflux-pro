@@ -148,7 +148,11 @@ static BOOL hasCloudKitEntitlement(void) {
 }
 
 static void stripCloudKitIfNeeded(id container) {
-    if (hasCloudKitEntitlement()) return;
+    // Sideloaded signatures either drop iCloud entitlements or keep stale ones
+    // whose team/container is no longer valid. NSPersistentCloudKitContainer
+    // then fails to load its store and a later -save: raises instead of
+    // returning NSError. The unlocked build is always sideloaded, so use the
+    // local SQLite store unconditionally.
     SEL descriptionsSel = sel_registerName("persistentStoreDescriptions");
     if (![container respondsToSelector:descriptionsSel]) return;
     id descriptions = ((id (*)(id, SEL))objc_msgSend)(container, descriptionsSel);
@@ -161,8 +165,11 @@ static void stripCloudKitIfNeeded(id container) {
         ((void (*)(id, SEL, id))objc_msgSend)(description, setOptionsSel, nil);
         stripped++;
     }
-    NSLog(@"[ConfluxProUnlock] no iCloud entitlement; stripped CloudKit options from %lu store description(s)",
-          (unsigned long)stripped);
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSLog(@"[ConfluxProUnlock] sideload mode: stripped CloudKit options from %lu store description(s), iCloud entitlement=%s",
+              (unsigned long)stripped, hasCloudKitEntitlement() ? "present (stale)" : "missing");
+    });
 }
 
 static void (*orig_loadPersistentStores)(id, SEL, void (^)(id, NSError *));
