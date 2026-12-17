@@ -58,6 +58,22 @@ python3 inject.py \
 
 不改代码段、不抹掉原签名/entitlements，交给 TrollStore 安装时重签。
 
+## iOS 3.x（iOS 17+）
+
+iOS 3.0.0 不再做 iOS 16 回退；它面向 iOS 17.0+，可直接用同一套 dylib 注入：
+
+```bash
+python3 inject.py \
+  --ipa "app.svn.Conflux-3.0.0.ipa" \
+  --dylib ConfluxProUnlock.dylib \
+  --force-ios3-ultra --out Conflux_3.0.0_Ultra_iOS.ipa
+```
+
+`--force-ios3-ultra` 对 3.0.0 二进制做两处补丁：
+
+- 本地 `PremiumType` 读取函数（`0x107d94`）改为直接返回 `2`；
+- `ResolvedPremium` 汇总写入处强制写 `type=Ultra`、`isLifetime=true`，压过服务端 IAP entitlement 快照返回的 `none`。
+
 ## tvOS 2.2.0 与侧载闪退
 
 tvOS 版 Conflux 2.2.0 的会员存储也是 MMKV 实例 `giwppioca`，键 `c/exp/lt` 与 iOS 相同，dylib 可直接复用。

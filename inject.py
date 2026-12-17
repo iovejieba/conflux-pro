@@ -53,6 +53,35 @@ class MachOEditor:
                 s_off += 80
         return best
 
+    def patch_ios3_premium(self):
+        """Force Conflux iOS 3.x premium state to Ultra.
+
+        Two version-specific patches for the 3.0.0 binary:
+        1. The local MMKV premium-type getter returns 2 immediately.
+        2. The ResolvedPremium atom updater is rewritten to store type=2
+           and lifetime=1, winning over any server entitlement snapshot.
+        Both sites are located by unique byte signatures.
+        """
+        local_sig = bytes.fromhex('f44fbea9fd7b01a9fd430091e8fe01d0')
+        resolve_sig = bytes.fromhex('79030039081b80b9a08319b81c0000127c6b2838')
+        local_off = self.data.find(local_sig)
+        resolve_off = self.data.find(resolve_sig)
+        if local_off < 0 or resolve_off < 0:
+            return None
+
+        # mov w0, #2; ret
+        self.data[local_off:local_off + 8] = bytes.fromhex('40008052c0035fd6')
+
+        # Reorder the block at the resolved-premium store:
+        #   mov w25,#2; strb w25,[x27]; ldrsw x8,[x24,#0x18]; mov w28,#1
+        # (the displaced lifetime spill is replaced by moving 1 at its use).
+        new_words = [0x52800059, 0x39000379, 0xB9801B08, 0x5280003C]
+        for i, word in enumerate(new_words):
+            struct.pack_into('<I', self.data, resolve_off + i * 4, word)
+        lifetime_use = resolve_off + 0x1DC
+        struct.pack_into('<I', self.data, lifetime_use, 0x52800028)  # mov w8,#1
+        return local_off, resolve_off, lifetime_use
+
     def patch_tvos_premium_getter(self):
         """Force the tvOS 2.2.0 PremiumType getter to return 2 (Ultra).
 
@@ -167,6 +196,8 @@ def main():
                     help='additional dylib to inject (repeatable); must match --tvos platform')
     ap.add_argument('--force-tvos-ultra', action='store_true',
                     help='patch Conflux tvOS 2.2.0 PremiumType getter to always return Ultra')
+    ap.add_argument('--force-ios3-ultra', action='store_true',
+                    help='patch Conflux iOS 3.0.0 premium getter and ResolvedPremium updater to Ultra')
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix='conflux_inject_')
@@ -180,6 +211,13 @@ def main():
 
     if args.backport_ios16 and args.tvos:
         raise SystemExit('--backport-ios16 is only for the iOS build')
+    if args.force_tvos_ultra and args.force_ios3_ultra:
+        raise SystemExit('use only one of --force-tvos-ultra / --force-ios3-ultra')
+    if args.force_ios3_ultra:
+        platforms = info.get('CFBundleSupportedPlatforms', [])
+        version = str(info.get('CFBundleShortVersionString', ''))
+        if 'iPhoneOS' not in platforms or not version.startswith('3.'):
+            raise SystemExit(f'--force-ios3-ultra expects an iOS 3.x IPA, got {platforms} {version}')
     if args.tvos:
         platforms = info.get('CFBundleSupportedPlatforms', [])
         if 'AppleTVOS' not in platforms:
@@ -215,6 +253,11 @@ def main():
         if patched_at is None:
             raise SystemExit('tvOS 2.2.0 PremiumType getter signature not found')
         print(f'[+] forced PremiumType getter (mov w0,#2; ret) at file offset {patched_at:#x}')
+    if args.force_ios3_ultra:
+        patched = ed.patch_ios3_premium()
+        if patched is None:
+            raise SystemExit('iOS 3.0.0 premium patch signatures not found')
+        print('[+] forced iOS 3.x premium getter at {:#x}, resolved updater at {:#x}, lifetime use at {:#x}'.format(*patched))
     if args.backport_ios16:
         for change in ed.backport_ios16():
             print('[+] ' + change)
