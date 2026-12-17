@@ -82,10 +82,12 @@ python3 inject.py \
   --ipa "Conflux (tvOS)_2.2.0.ipa" \
   --dylib dist-ConfluxProUnlock-tvOS.dylib \
   --extra-dylib tvSideLoadFix.dylib \
-  --tvos --out Conflux_2.2.0_tvOS_Ultra.ipa
+  --tvos --force-tvos-ultra --out Conflux_2.2.0_tvOS_Ultra.ipa
 ```
 
 `--extra-dylib` 可重复，用来保留现有的防闪退库。注入后主程序应同时包含两条 `LC_LOAD_DYLIB`，`ConfluxProUnlock-tvOS.dylib` 的 `LC_BUILD_VERSION` 平台应为 3（tvOS），并由侧载工具重新签名整个 IPA；tvOS dylib 已用 `ldid` 做 ad-hoc 签名。
+
+`--force-tvos-ultra` 会额外把 tvOS 2.2.0 的 `PremiumType` getter（文件偏移 `0xafa50`）改成 `mov w0,#2; ret`。该 getter 原本从 `giwppioca` MMKV 的 `c` 键读取并映射 `1=Pro / 2=Ultra`；直接改入口可以避免 PremiumType 在启动时被缓存成 `none`，确保 UI 和功能检查都拿到 Ultra。
 
 ## 验证
 

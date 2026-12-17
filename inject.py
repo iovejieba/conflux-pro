@@ -53,6 +53,21 @@ class MachOEditor:
                 s_off += 80
         return best
 
+    def patch_tvos_premium_getter(self):
+        """Force the tvOS 2.2.0 PremiumType getter to return 2 (Ultra).
+
+        The function at file offset 0xafa50 reads MMKV key "c" from the
+        giwppioca store and maps 1->Pro, 2->Ultra. Replacing its entry with
+        `mov w0, #2; ret` makes every premium-state lookup return Ultra.
+        The signature is checked first so other builds are left untouched.
+        """
+        sig = bytes.fromhex('f44fbea9fd7b01a9fd430091e8a301f0')
+        off = self.data.find(sig)
+        if off < 0:
+            return None
+        self.data[off:off + 8] = bytes.fromhex('40008052c0035fd6')
+        return off
+
     def build_platform(self):
         for off, cmd, cmdsize in self.commands():
             if cmd == LC_BUILD_VERSION:
@@ -150,6 +165,8 @@ def main():
                     help='validate tvOS platform for both app and injected dylib')
     ap.add_argument('--extra-dylib', action='append', default=[],
                     help='additional dylib to inject (repeatable); must match --tvos platform')
+    ap.add_argument('--force-tvos-ultra', action='store_true',
+                    help='patch Conflux tvOS 2.2.0 PremiumType getter to always return Ultra')
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix='conflux_inject_')
@@ -191,6 +208,13 @@ def main():
     os.makedirs(fw, exist_ok=True)
 
     ed = MachOEditor(exe)
+    if args.force_tvos_ultra:
+        if not args.tvos:
+            raise SystemExit('--force-tvos-ultra requires --tvos')
+        patched_at = ed.patch_tvos_premium_getter()
+        if patched_at is None:
+            raise SystemExit('tvOS 2.2.0 PremiumType getter signature not found')
+        print(f'[+] forced PremiumType getter (mov w0,#2; ret) at file offset {patched_at:#x}')
     if args.backport_ios16:
         for change in ed.backport_ios16():
             print('[+] ' + change)
