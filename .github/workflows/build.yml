@@ -16,10 +16,8 @@ jobs:
       - name: Install host dependencies
         run: |
           set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils make git perl libxml2 libtinfo6 libncurses6
-          sudo apt-get install -y --no-install-recommends libssl3t64 || sudo apt-get install -y --no-install-recommends libssl3 || true
-          ldconfig
+          command -v git make perl curl xz || true
+          ldconfig -p | grep -E 'libtinfo|libncurses|libssl|libxml2' || true
 
       - name: Setup Theos and iOS cross toolchain
         run: |
