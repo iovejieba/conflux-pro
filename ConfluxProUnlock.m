@@ -260,8 +260,18 @@ static uint8_t *mainTextBase(size_t *textSize) {
                 const struct segment_command_64 *segment =
                     (const struct segment_command_64 *)command;
                 if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0) {
-                    if (textSize) *textSize = (size_t)segment->vmsize;
-                    return (uint8_t *)header;
+                    // Scan only __TEXT,__text so that signature byte arrays
+                    // placed in __const (especially when statically linked)
+                    // cannot be mistaken for the target functions.
+                    const struct section_64 *section =
+                        (const struct section_64 *)(segment + 1);
+                    for (uint32_t s = 0; s < segment->nsects; s++) {
+                        if (strncmp(section[s].sectname, "__text",
+                                    sizeof(section[s].sectname)) == 0) {
+                            if (textSize) *textSize = (size_t)section[s].size;
+                            return (uint8_t *)header + (section[s].addr - segment->vmaddr);
+                        }
+                    }
                 }
             }
             if (command->cmdsize == 0) break;
@@ -312,7 +322,7 @@ static void applyRuntimePremiumPatches(void) {
         size_t textSize = 0;
         uint8_t *base = mainTextBase(&textSize);
         if (!base || textSize == 0) {
-            NSLog(@"[ConfluxProUnlock] runtime premium patch: main __TEXT not found");
+            NSLog(@"[ConfluxProUnlock] runtime premium patch: main __TEXT,__text not found");
             return;
         }
 
